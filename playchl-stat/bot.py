@@ -582,7 +582,23 @@ async def before_update(): await bot.wait_until_ready()
 
 # Additional public-page readers: Advanced, Stats+, and Awards Race.
 # These extract rendered HTML tables; the live PlayCHL markup must be verified.
+_EXPANDED_STATS_TTL = 60
+_EXPANDED_STATS_CACHE = {}
+_EXPANDED_STATS_LOCKS = {}
+
 async def expanded_stats(tab):
+    # Share one fetch per tab across simultaneous requests. Never serve expired
+    # numbers or cache a failed/empty extraction.
+    lock = _EXPANDED_STATS_LOCKS.setdefault(tab, asyncio.Lock())
+    async with lock:
+        cached = _EXPANDED_STATS_CACHE.get(tab)
+        if cached is not None and time.monotonic() - cached[0] < _EXPANDED_STATS_TTL:
+            return [row.copy() for row in cached[1]]
+        rows = await _read_expanded_stats(tab)
+        _EXPANDED_STATS_CACHE[tab] = (time.monotonic(), rows)
+        return [row.copy() for row in rows]
+
+async def _read_expanded_stats(tab):
     tables = await page_tables('/statistics', tab)
     results = []
     for table in tables:
@@ -853,7 +869,8 @@ def roster_player_embed(player):
                     value="No matching published PlayCHL Advanced row was found for this player. "
                           "Roster membership does not imply recorded advanced statistics.",
                     inline=False)
-    embed.set_footer(text="Source: current PlayCHL team profile · TC players included")
+    source = "Last verified PlayCHL roster (Nov 15, 2026)" if player.get("snapshot") else "PlayCHL team profile"
+    embed.set_footer(text=source + " · TC players included")
     return embed
 
 class CapitalsRosterView(discord.ui.View):
@@ -894,10 +911,11 @@ class CapitalsRosterView(discord.ui.View):
         dated=any(p.get("snapshot") for p in self.players)
         source=("Last verified roster (Nov 15, 2026)" if dated
                 else "Current PlayCHL roster")
+        refresh_hint = "\nMissing someone? Tap **Refresh live roster**." if dated else ""
         return (f"**Washington Capitals Player Picker** • {regular} roster players + {tc} TC players\n"
                 f"**Source:** {source}\n"
                 f"Page {self.page+1}/{self.max_page+1} — select a player below to "
-                "post their available statistics in this channel.")
+                "post their available statistics in this channel." + refresh_hint)
 
     @discord.ui.button(label="Refresh live roster",style=discord.ButtonStyle.primary,row=2)
     async def refresh_roster(self,interaction:discord.Interaction,button:discord.ui.Button):
