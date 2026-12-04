@@ -420,8 +420,9 @@ async def schedule_rows():
                 )
                 log.info('Schedule reader found %d game links', len(cards))
                 output = []
+                now = datetime.now(timezone.utc)
                 for card in cards:
-                    parsed = parse_schedule_card(card['text'])
+                    parsed = parse_schedule_card(card['text'], now=now)
                     if parsed:
                         parsed['GAME_URL'] = BASE + card['href']
                         output.append(parsed)
@@ -434,14 +435,38 @@ async def schedule_rows():
                 await browser.close()
 
 
-def parse_schedule_card(text):
+def parse_schedule_card(text, *, now=None):
     """Read a game link's date, time, two team codes and status."""
     lines = [re.sub(r'\s+', ' ', line).strip() for line in text.splitlines() if line.strip()]
     whole = ' '.join(lines)
-    date_match = re.search(r'\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\b', whole, re.I)
+    date_match = re.search(r'\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\b(?:,?\s+(\d{4})\b)?', whole, re.I)
     if not date_match:
         return None
     time_match = re.search(r'\b(\d{1,2}:\d{2}\s*[AP]M)\b', whole, re.I)
+    source_zone = None
+    if time_match:
+        zone_match = re.match(r'\s*(UTC|GMT|EST|EDT|ET)\b', whole[time_match.end():], re.I)
+        if zone_match:
+            source_zone = {
+                'UTC': timezone.utc, 'GMT': timezone.utc, 'ET': EASTERN,
+                'EST': timezone(timedelta(hours=-5)), 'EDT': timezone(timedelta(hours=-4)),
+            }[zone_match.group(1).upper()]
+    clock = None
+    if time_match:
+        try:
+            clock = datetime.strptime(re.sub(r'\s+', '', time_match.group(1)).upper(), '%I:%M%p').time()
+        except ValueError:
+            pass
+    now = now or datetime.now(timezone.utc)
+    reference = now.astimezone(source_zone or EASTERN).date()
+    raw_date = f"{date_match.group(1)} {date_match.group(2)}"
+    explicit_year = date_match.group(3)
+    source_date = closest_schedule_date(raw_date, reference, explicit_year)
+    if source_date is None:
+        return None
+    start = (datetime.combine(source_date, clock, source_zone)
+             if clock is not None and source_zone is not None else None)
+    eastern = start.astimezone(EASTERN) if start is not None else None
     codes = r'BUF|ANA|SEA|DET|CGY|SJS|UTAH|MIN|WSH|VGK'
     # Team names can be separate DOM nodes from their AWAY/HOME labels.
     # Identify both team codes in visual order, rather than requiring adjacency.
@@ -453,8 +478,10 @@ def parse_schedule_card(text):
         return None
     status_match = re.search(r'\b(Sched(?:uled)?|Final|Forfeit|Live|In Progress|Postponed|Cancelled|Canceled)\b', whole, re.I)
     return {
-        'DATE': date_match.group(0),
-        'TIME': time_match.group(1) + ' ET' if time_match else '',
+        'DATE': (eastern.date() if eastern else source_date).isoformat(),
+        'TIME': (eastern.strftime('%I:%M %p').lstrip('0') + ' ET' if eastern
+                 else 'Time zone unverified' if clock is not None else 'Time TBD'),
+        'START_AT': start.astimezone(timezone.utc).isoformat() if start else '',
         'AWAY': away,
         'HOME': home,
         'STATUS': status_match.group(1) if status_match else '',
@@ -470,6 +497,19 @@ def schedule_for_team(rows, team):
             selected.append(row)
     return selected
 
+def closest_schedule_date(raw, reference, explicit_year=None):
+    # Infers the year only for cards that do not include it, including Jan 1
+    # and leap-day cards without shifting dates at the Eastern/UTC crossover.
+    years = (int(explicit_year),) if explicit_year else range(reference.year - 1, reference.year + 2)
+    candidates = []
+    for year in years:
+        try:
+            candidates.append(datetime.strptime(f'{raw} {year}', '%b %d %Y').date())
+        except ValueError:
+            continue
+    return min(candidates, key=lambda d: abs((d - reference).days), default=None)
+
+
 def game_date(row):
     raw = first_key(row, 'DATE', 'GAME DATE', 'DAY', 'WHEN')
     for fmt in ('%Y-%m-%d', '%m/%d/%Y', '%m/%d/%y', '%b %d, %Y', '%B %d, %Y', '%a, %b %d, %Y'):
@@ -477,29 +517,33 @@ def game_date(row):
             return datetime.strptime(raw, fmt).date()
         except ValueError:
             pass
-    # PlayCHL cards show e.g. "Nov 12" without a year. Choose the closest
-    # calendar year to today, handling December/January season rollover.
-    try:
-        md = datetime.strptime(raw, '%b %d')
-    except ValueError:
-        return None
-    today = datetime.now(EASTERN).date()
-    candidates = [date(year, md.month, md.day) for year in (today.year - 1, today.year, today.year + 1)]
-    return min(candidates, key=lambda d: abs((d - today).days))
+    return closest_schedule_date(raw, datetime.now(EASTERN).date())
 
 
-def upcoming(rows):
-    today = datetime.now(EASTERN).date()
-    return sorted(
-        [r for r in rows if game_date(r) is not None and game_date(r) >= today
-         and first_key(r, 'STATUS').casefold() in ('sched', 'scheduled', 'postponed', '')],
-        key=lambda r: (game_date(r), datetime.strptime(re.search(r'\d{1,2}:\d{2}\s*[AP]M', first_key(r, 'TIME'), re.I).group().replace(' ', '').upper(), '%I:%M%p').time() if re.search(r'\d{1,2}:\d{2}\s*[AP]M', first_key(r, 'TIME'), re.I) else datetime.min.time())
-    )
+def upcoming(rows, *, now=None):
+    now = now or datetime.now(timezone.utc)
+    future = []
+    for row in rows:
+        if first_key(row, 'STATUS').casefold() not in ('sched', 'scheduled', ''):
+            continue
+        try:
+            start = datetime.fromisoformat(first_key(row, 'START_AT'))
+        except ValueError:
+            continue
+        if start.tzinfo is not None and start >= now:
+            future.append((start, row))
+    future.sort(key=lambda entry: entry[0])
+    return [row for _, row in future]
 
 def schedule_lines(rows, team):
-    lines=[f'CHL SCHEDULE - {team} (times as shown on PlayCHL)']
+    lines=[f'CHL SCHEDULE - {team} (Eastern time where confirmed)']
     for row in rows[:20]:
         date_text=first_key(row,'DATE','GAME DATE','DAY','WHEN')
+        try:
+            local_day = date.fromisoformat(date_text)
+            date_text = f'{local_day:%b} {local_day.day}'
+        except ValueError:
+            pass
         time_text=first_key(row,'TIME','START','START TIME','PUCK DROP')
         home=first_key(row,'HOME','HOME TEAM')
         away=first_key(row,'AWAY','AWAY TEAM','VISITOR','VISITING TEAM')
@@ -517,7 +561,11 @@ async def schedule_command(interaction:discord.Interaction, team:str='WSH'):
         rows=schedule_for_team(await schedule_rows(),code)
         if not rows:
             return await interaction.followup.send('No games found for '+code+' in the readable schedule.',ephemeral=True)
-        await reply(interaction,schedule_lines(upcoming(rows) or rows,code))
+        future = upcoming(rows)
+        lines = schedule_lines(future or rows,code)
+        if not future:
+            lines.insert(1, 'No future start times verified. Showing source listings.')
+        await reply(interaction,lines)
     except Exception as e:
         log.exception('Schedule command failed')
         await interaction.followup.send('Unable to read CHL schedule: '+str(e),ephemeral=True)
@@ -528,7 +576,7 @@ async def nextgame_command(interaction:discord.Interaction):
     try:
         games=upcoming(schedule_for_team(await schedule_rows(),'WSH'))
         if not games:
-            return await interaction.followup.send('No future Washington games with recognizable dates were found.',ephemeral=True)
+            return await interaction.followup.send('No future Washington start time could be verified. Check the PlayCHL schedule for updates.',ephemeral=True)
         await reply(interaction,schedule_lines(games[:1],'WSH'))
     except Exception as e:
         log.exception('Next game lookup failed')
